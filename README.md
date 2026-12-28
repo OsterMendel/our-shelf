@@ -21,6 +21,7 @@ The music plays inside this app, through Spotify's official web player. The phon
 - Closing the app stops the sound. Opening it again and tapping play carries on from the same place.
 - When an album ends, Spotify may try to continue with its own choices. The app pauses it.
 - On a locked phone, a playing song or episode should continue, but moving on to the next song may wait until the app is opened. This depends on the phone.
+- For every update, raise the version number everywhere: `VERSION` in `app.js`, `CACHE` and the `?v=` in `sw.js`, and the `?v=` in `index.html`. Phones then switch by themselves when the app is opened.
 - Spotify's script makes only one player ready per page, and says nothing when its server turns the player away. So the app reconnects the same player, and loads the script again for a fresh start. Never create a second `Spotify.Player`.
 - Spotify's web player asks for permission to see the account's email and subscription. The app never reads them.
 - The approved list is stored only on that phone. *Change what's here > Copy the whole list* makes a backup. Copy it on another phone and tap *Paste our list* on the empty shelf, or paste it into the search box.
