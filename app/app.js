@@ -6,7 +6,7 @@ const CFG = window.SHELF_CONFIG || {};
 const API = CFG.apiBase || "https://api.spotify.com/v1";
 const ACCOUNTS = CFG.accountsBase || "https://accounts.spotify.com";
 // Spotify's web player asks for the email and private scopes; this app never reads either.
-const VERSION = 6;
+const VERSION = 7;
 const SCOPES = "streaming user-read-email user-read-private user-modify-playback-state user-read-playback-position";
 const REDIRECT = location.origin + location.pathname.replace(/index\.html$/, "");
 const $ = id => document.getElementById(id);
@@ -176,14 +176,32 @@ let starting = null, newToken = false, playTurn = 0;
 const notes = [];                // what the player did, for the player check
 const note = t => { notes.push((performance.now() / 1000).toFixed(1) + "s " + t); if (notes.length > 25) notes.shift(); };
 
+// The hidden frame talks to Spotify's script with messages. Seeing them shows how far it got.
+let alive = false, born = 0, loads = 0;
+const FRAME = 'iframe[alt="Audio Playback Container"]', SDK_HOST = "https://sdk.scdn.co";
+addEventListener("message", e => {
+  const topic = e.data?.type === "SP_MESSAGE" && e.data.body?.topic;
+  if (!topic || (e.origin !== SDK_HOST && !CFG.sdkUrl) || e.source !== document.querySelector(FRAME)?.contentWindow) return;
+  if (!alive) note("frame answered (" + topic + ")");
+  alive = true;
+});
+
 // Spotify's script keeps one hidden frame, and only the first player made in that frame ever becomes ready. It also says
 // nothing when Spotify's server turns the player away. So a quiet player is reconnected, never replaced by a second one,
 // and a truly fresh start loads the script and its frame again.
 function loadPlayer() {
   if (player || !store.get("token")) return;
+  born = Date.now(); alive = false; loads++;
   const make = () => {
     if (player || !store.get("token")) return;
     note("script loaded");
+    const frame = document.querySelector(FRAME);
+    if (!frame) note("no frame");
+    else {
+      frame.addEventListener("load", () => note("frame loaded"));
+      // Spotify makes it 0 by 0 and just off the screen. If it did not answer like that, give it a little room on the screen.
+      if (loads > 1) for (const [k, v] of [["width", "2px"], ["height", "2px"], ["left", "0"], ["top", "0"], ["opacity", "0.01"], ["pointer-events", "none"]]) frame.style.setProperty(k, v, "important");
+    }
     const p = player = new Spotify.Player({ name: "Our Shelf", volume: 1, enableMediaSession: true,
       getOAuthToken: cb => { note("asked for the sign-in"); const force = newToken; newToken = false; accessToken(force).then(cb, e => { refused = e.message; note("sign-in failed: " + e.message); }); } });
     const on = (name, fn) => p.addListener(name, e => { if (player === p) fn(e); });
@@ -211,18 +229,19 @@ function reconnect() { note("reconnecting"); player.disconnect(); connect(); }
 function reloadPlayer() {
   note("starting over");
   player?.disconnect(); player = deviceId = linked = null; mustStart = true; refused = "";
-  document.querySelectorAll('script[data-sdk], iframe[alt="Audio Playback Container"]').forEach(x => x.remove());
+  document.querySelectorAll("script[data-sdk], " + FRAME).forEach(x => x.remove());
   delete window.Spotify;
   loadPlayer();
 }
 const readyDevice = () => starting ??= getReady().finally(() => { starting = null; });
 async function getReady() {
-  let reloaded = false;
+  let reloads = 0;
   loadPlayer();
-  for (let i = 0; i < 180 && !deviceId; i++) { // 45 seconds
+  for (let i = 0; i < 190 && !deviceId; i++) { // about 48 seconds
     const quiet = Date.now() - linkedAt;
     if (!store.get("token")) throw new Error("Please sign in to Spotify again.");
-    if ((refused || i === 80) && !reloaded) { reloaded = true; reloadPlayer(); }
+    const age = Date.now() - born;
+    if (refused ? reloads < 1 : reloads < 2 && age > (alive || !player ? 20000 : 12000)) { reloads++; reloadPlayer(); }
     else if (refused) break;
     else if (player && (linked ? quiet > 4000 : linked === false && quiet > 1500)) reconnect();
     await wait(250);
@@ -494,6 +513,21 @@ const notHere = () => [backBtn("/"), h("h1", {}, "Not on your shelf"), h("p", { 
 async function reach(host) {
   try { await fetch("https://" + host + "/", { mode: "no-cors", cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(8000) }); return ""; } catch { return host; }
 }
+// Fetches something Spotify's frame needs, the way the frame does, and says what came back.
+async function get(url) {
+  try { const r = await fetch(url, { cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(12000) }); return r.status + ", " + (await r.text()).length + " letters"; }
+  catch (e) { return "FAILED (" + e.name + ": " + e.message + ")"; }
+}
+// Opens Spotify's frame once more, at a normal size, to see whether it answers at all on this phone.
+const tryFrame = () => new Promise(done => {
+  const f = h("iframe", { src: SDK_HOST + "/embedded/index.html", allow: "encrypted-media; autoplay", style: "width:200px;height:40px;border:0" }), t0 = Date.now(), secs = () => ((Date.now() - t0) / 1000).toFixed(1) + "s";
+  let loaded = "never loaded";
+  const end = t => { removeEventListener("message", hear); clearTimeout(timer); f.remove(); done(t); };
+  const hear = e => { if (e.source === f.contentWindow) end("answered after " + secs()); };
+  const timer = setTimeout(() => end("NO ANSWER, " + loaded), 10000);
+  addEventListener("message", hear); f.addEventListener("load", () => { loaded = "loaded after " + secs(); });
+  document.body.append(f);
+});
 // A short report that can be sent to whoever looks after the app.
 async function checkPlayerReport(box) {
   box.replaceChildren(h("p", { class: "soft" }, "Checking… this can take up to a minute."));
@@ -501,8 +535,10 @@ async function checkPlayerReport(box) {
   const drm = [await can("com.widevine.alpha", ["cenc"]) && "Widevine", await can("com.apple.fps.1_0", ["sinf", "skd", "cenc"]) && "FairPlay"].filter(Boolean);
   const blocked = (await Promise.all(["apresolve.spotify.com", "spclient.wg.spotify.com", "gew1-spclient.spotify.com", "gue1-dealer.g2.spotify.com", "gew1-dealer.g2.spotify.com"].map(reach))).filter(Boolean);
   let started = "yes"; try { await readyDevice(); } catch { started = "NO"; }
+  const more = deviceId ? [] : ["Phone says it is online: " + (navigator.onLine ? "yes" : "NO"), "Frame's code: " + await get(SDK_HOST + "/embedded/index.js"),
+    "Server lookup: " + await get("https://apresolve.spotify.com/?type=dealer-g2&type=spclient"), "Second frame: " + await tryFrame()];
   const text = ["Our Shelf player check", "App version: " + VERSION, "Protected music supported: " + (drm.join(", ") || "NO"), "Spotify's player downloaded: " + (window.Spotify ? "yes" : "NO"), "Player started: " + started,
-    "Spotify's complaint: " + (refused || trouble || "none"), "Places the phone cannot reach: " + (blocked.join(", ") || "none"), "Steps: " + notes.join(", "), "Opened from: " + (matchMedia("(display-mode: standalone)").matches || navigator.standalone ? "Home Screen icon" : "browser"), "Browser: " + navigator.userAgent].join("\n");
+    "Spotify's complaint: " + (refused || trouble || "none"), "Places the phone cannot reach: " + (blocked.join(", ") || "none"), "Steps: " + notes.join(", "), ...more, "Opened from: " + (matchMedia("(display-mode: standalone)").matches || navigator.standalone ? "Home Screen icon" : "browser"), "Browser: " + navigator.userAgent].join("\n");
   box.replaceChildren(h("p", { style: "white-space:pre-wrap;overflow-wrap:anywhere" }, text),
     h("div", { class: "actions" }, h("button", { class: "btn main", onclick: () => navigator.clipboard.writeText(text).then(() => toast("Copied."), () => toast("Take a screenshot instead.")) }, "Copy this")));
 }
