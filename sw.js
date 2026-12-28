@@ -1,5 +1,5 @@
 // Keeps the app's own files available offline. Never touches Spotify requests.
-const CACHE = "shelf-4";
+const CACHE = "shelf-5";
 const SHELL = ["./", "style.css", "app.js", "config.js", "manifest.webmanifest", "icon-192.png", "icon-180.png"];
 const urls = SHELL.map(p => new URL(p, self.registration.scope).href);
 
