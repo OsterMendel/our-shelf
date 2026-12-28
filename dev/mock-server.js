@@ -1,4 +1,5 @@
 // Pretend Spotify, for testing the app without a real account:  node dev/mock-server.js 5340
+// With REAL_SDK=1 the page loads Spotify's real player script, to check that it is allowed to run.
 // Serves ../app and imitates the parts of Spotify's API that the app uses.
 const http = require("http"), fs = require("fs"), path = require("path"), crypto = require("crypto");
 const PORT = Number(process.argv[2] || 5340), APP = path.join(__dirname, "..", "app");
@@ -18,7 +19,21 @@ const cut = (items, q) => { const limit = Number(q.get("limit") || 20), o = Numb
   if (limit > S.maxLimit) return { status: 400, error: "Invalid limit" };
   return { items: items.slice(o, o + limit), next: o + limit < items.length ? "more" : null, total: items.length }; };
 const grant = () => { S.access = crypto.randomBytes(6).toString("hex"); S.refresh = crypto.randomBytes(6).toString("hex"); return { access_token: S.access, refresh_token: S.refresh, expires_in: 3600 }; };
-const tick = () => { const p = S.player; if (p?.is_playing) { const n = Date.now(); p.progress_ms += n - S.at; S.at = n; } };
+const tick = () => { const p = S.player; if (!p?.is_playing) return;
+  const n = Date.now(); p.progress_ms += n - S.at; S.at = n;
+  if (p.progress_ms < p.item.duration_ms) return;
+  p.progress_ms = 0; S.i++;
+  if (S.queue[S.i]) p.item = find(S.queue[S.i]);
+  else if (S.autoplay) p.item = { uri: "spotify:track:unwanted", name: "Something Spotify picked", type: "track", duration_ms: 200000, artists: [{ name: "Stranger" }], album: albums[30] };
+  else { S.i = 0; p.item = find(S.queue[0]); p.is_playing = false; } };
+// A stand-in for Spotify's web player script, driven by this server.
+const SDK = `window.Spotify={Player:class{constructor(o){this.o=o;this.l={}}addListener(n,f){(this.l[n]??=[]).push(f);return true}
+emit(n,v){(this.l[n]||[]).forEach(f=>f(v))}cmd(c){return fetch("/sdk/"+c,{method:"POST"}).then(r=>r.json())}
+async connect(){this.o.getOAuthToken(()=>{});await this.cmd("connect");this.emit("ready",{device_id:"web"});let last="";
+this.t??=setInterval(async()=>{const s=await this.getCurrentState(),k=s&&s.track_window.current_track.uri+s.paused;if(k&&k!==last){last=k;this.emit("player_state_changed",s)}},150);return true}
+disconnect(){clearInterval(this.t)}activateElement(){window.__activated=(window.__activated||0)+1;return Promise.resolve()}
+getCurrentState(){return this.cmd("state")}pause(){return this.cmd("pause")}resume(){return this.cmd("resume")}seek(m){return this.cmd("seek?ms="+m)}nextTrack(){return this.cmd("next")}previousTrack(){return this.cmd("prev")}}};
+setTimeout(()=>window.onSpotifyWebPlaybackSDKReady());`;
 const find = uri => { const i = uri.split(":")[2];
   for (const al of albums) { const t = tracksOf(al).find(x => x.id === i); if (t) return { ...t, album: al, ...link("track", i) }; }
   for (const s of shows) { const e = episodesOf(s).find(x => x.id === i); if (e) return { ...e, show: s, ...link("episode", i) }; } };
@@ -33,7 +48,18 @@ http.createServer(async (req, res) => {
   if (p.startsWith("/art/")) { const n = Number(p.slice(5)); res.writeHead(200, { "Content-Type": "image/svg+xml" });
     return res.end(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="hsl(${n * 67 % 360} 38% 42%)"/><circle cx="${3 + n % 5}" cy="6" r="3" fill="hsl(${n * 67 % 360 + 40} 55% 72%)"/></svg>`); }
   if (p === "/config.js") { res.writeHead(200, { "Content-Type": "text/javascript" });
-    return res.end(`window.SHELF_CONFIG={clientId:${JSON.stringify(q.get("c") ?? "a".repeat(32))},apiBase:"/v1",accountsBase:"/accounts"};`); }
+    return res.end(`window.SHELF_CONFIG={clientId:${JSON.stringify(q.get("c") ?? "a".repeat(32))},apiBase:"/v1",accountsBase:"/accounts"${process.env.REAL_SDK ? "" : ',sdkUrl:"/sdk.js"'}};`); }
+  if (p === "/sdk.js") { res.writeHead(200, { "Content-Type": "text/javascript" }); return res.end(SDK); }
+  if (p.startsWith("/sdk/")) { tick(); const c = p.slice(5), pl = S.player;
+    if (c === "connect") { S.devices = [{ id: "web", name: "Our Shelf", type: "Computer", is_active: true }]; if (!S.keep) S.player = null; }
+    else if (pl && c === "pause") pl.is_playing = false;
+    else if (pl && c === "resume") { pl.is_playing = true; S.at = Date.now(); }
+    else if (pl && c === "seek") { pl.progress_ms = Number(q.get("ms")); S.at = Date.now(); }
+    else if (pl && (c === "next" || c === "prev")) { const i = S.i + (c === "next" ? 1 : -1); if (S.queue[i]) { S.i = i; pl.item = find(S.queue[i]); pl.progress_ms = 0; S.at = Date.now(); } }
+    if (!S.player) { res.writeHead(200, { "Content-Type": "application/json" }); return res.end("null"); }
+    const { item: t, is_playing, progress_ms } = S.player;
+    return send({ paused: !is_playing, position: progress_ms, duration: t.duration_ms, shuffle: !!S.shuffle, repeat_mode: 0, context: { uri: null },
+      track_window: { current_track: { uri: t.uri, id: t.id, type: t.type, name: t.name, artists: t.show ? [{ name: t.show.name }] : t.artists, album: t.show ? { name: t.show.name, images: t.show.images } : { name: t.album.name, images: [...t.album.images].reverse() } } } }); }
   if (p === "/accounts/authorize") { S.challenge = q.get("code_challenge"); S.redirect = q.get("redirect_uri"); S.scope = q.get("scope");
     res.writeHead(302, { Location: `${S.redirect}?code=abc&state=${encodeURIComponent(q.get("state"))}` }); return res.end(); }
   if (p === "/accounts/api/token") { const f = new URLSearchParams(body);
@@ -60,11 +86,12 @@ http.createServer(async (req, res) => {
       tick(); const b = body ? JSON.parse(body) : null;
       if (sub === "play") {
         if (b?.uris) { if (!S.episodeUris && b.uris[0].includes("episode")) return fail(400, "Unsupported uri"); S.queue = b.uris; S.i = 0; }
-        else if (b) { const [, t, cid] = b.context_uri.split(":"); S.queue = (t === "album" ? tracksOf(albums.find(x => x.id === cid)) : episodesOf(shows.find(x => x.id === cid))).map(x => x.uri); S.i = b.offset.position ?? S.queue.indexOf(b.offset.uri); }
+        else if (b) { const [, t, cid] = b.context_uri.split(":"); S.queue = (t === "album" ? tracksOf(albums.find(x => x.id === cid)) : episodesOf(shows.find(x => x.id === cid))).map(x => x.uri); S.i = b.offset?.position ?? S.queue.indexOf(b.offset.uri); }
         if (b) S.player = { item: find(S.queue[S.i]), progress_ms: b.position_ms || 0 };
         if (!S.player) return fail(404, "Nothing to play", "NO_ACTIVE_DEVICE");
         S.player.is_playing = true; S.player.device = dev; S.at = Date.now(); S.devices.forEach(d => d.is_active = d === dev);
-      } else if (sub === "pause") S.player.is_playing = false;
+      } else if (sub === "shuffle") S.shuffle = q.get("state") === "true";
+      else if (sub === "pause") S.player.is_playing = false;
       else if (sub === "seek") { S.player.progress_ms = Number(q.get("position_ms")); S.at = Date.now(); }
       else if (sub === "next" || sub === "previous") { S.i = Math.max(0, S.i + (sub === "next" ? 1 : -1)); if (!S.queue[S.i]) return fail(403, "Restriction violated"); S.player.item = find(S.queue[S.i]); S.player.progress_ms = 0; S.at = Date.now(); }
       return send(null, 204);
