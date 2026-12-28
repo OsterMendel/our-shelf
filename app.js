@@ -1,11 +1,12 @@
 "use strict";
 /* Our Shelf: shows only approved artists and podcasts.
-   Spotify's own app on the phone makes the sound; this page tells it what to play. */
+   Spotify's web player runs inside this page, so the phone needs no Spotify app. */
 
 const CFG = window.SHELF_CONFIG || {};
 const API = CFG.apiBase || "https://api.spotify.com/v1";
 const ACCOUNTS = CFG.accountsBase || "https://accounts.spotify.com";
-const SCOPES = "user-read-playback-state user-modify-playback-state user-read-playback-position";
+// Spotify's web player asks for the email and private scopes; this app never reads either.
+const SCOPES = "streaming user-read-email user-read-private user-modify-playback-state user-read-playback-position";
 const REDIRECT = location.origin + location.pathname.replace(/index\.html$/, "");
 const $ = id => document.getElementById(id);
 
@@ -41,8 +42,8 @@ const iconBtn = (name, label, onclick, cls = "") => h("button", { class: "icon "
 const cover = (url, cls) => url ? h("img", { src: url, alt: "", loading: "lazy", class: cls }) : h("span", { class: "blank " + (cls || "") });
 // Spotify lists images largest first; take the smallest that is still sharp enough.
 function pic(images, min = 300) {
-  const l = (images || []).filter(Boolean);
-  return (l.filter(i => (i.width || 640) >= min).pop() || l[0] || {}).url || "";
+  const l = (images || []).filter(Boolean).sort((a, b) => (b.width || 0) - (a.width || 0));
+  return (l.filter(i => i.width >= min).pop() || l[0] || {}).url || "";
 }
 const names = list => (list || []).map(a => a.name).join(", ");
 const clock = ms => { const s = Math.max(0, Math.floor(ms / 1000)), m = Math.floor(s / 60), hr = Math.floor(m / 60);
@@ -133,115 +134,121 @@ function approve(type, item) {
 }
 function unapprove(type, id) { const l = shelf(); l[type] = l[type].filter(x => x.id !== id); store.set("list", l); }
 
-/* ---------- playing ---------- */
-let now = null, nowAt = 0, pollTimer;
-const isPhone = matchMedia("(pointer: coarse)").matches;
+/* ---------- playing (Spotify's web player runs inside this page) ---------- */
+// now: what the bar shows. job: what she chose, so nothing outside it gets played.
+let now = store.get("now"), nowAt = 0, job = store.get("last"), player = null, deviceId = null;
+let mustStart = true;   // the web player has nothing loaded, so Play has to send the choice again
+let finished = false, switchingUntil = 0;
+if (now) now.is_playing = false;
+if (!job?.uris) job = now = null; // saved by an older version
 
-function chooseDevice(devices) {
-  const saved = store.get("device");
-  if (saved) return devices.find(d => d.id === saved.id) || devices.find(d => d.name === saved.name && d.type === saved.type);
-  const phones = devices.filter(d => d.type === "Smartphone");
-  return isPhone && phones.length === 1 ? phones[0] : null;
+function startPlayer() {
+  if (player || !store.get("token")) return;
+  const make = () => {
+    if (player || !store.get("token")) return;
+    player = new Spotify.Player({ name: "Our Shelf", volume: 1, enableMediaSession: true,
+      getOAuthToken: cb => { accessToken().then(cb, e => toast(e.message)); } });
+    const on = (name, fn) => player.addListener(name, fn);
+    on("ready", e => { deviceId = e.device_id; });
+    on("not_ready", () => { deviceId = null; mustStart = true; });
+    on("player_state_changed", onState);
+    on("autoplay_failed", () => { if (now) { now.is_playing = false; drawPlayer(); } toast("Tap play to start."); });
+    on("initialization_error", () => toast("This browser cannot play Spotify. Try Safari on iPhone or Chrome on Android."));
+    on("authentication_error", () => toast("Spotify did not accept the sign-in for playing. Sign out and in again."));
+    on("account_error", () => toast("Playing needs a Spotify Premium account."));
+    on("playback_error", () => toast("Spotify could not play that one."));
+    player.connect();
+  };
+  if (window.Spotify) return make();
+  window.onSpotifyWebPlaybackSDKReady = make;
+  if (!document.querySelector("script[data-sdk]")) document.head.append(h("script", { src: CFG.sdkUrl || "https://sdk.scdn.co/spotify-player.js", "data-sdk": "1", onerror: e => e.target.remove() }));
 }
-async function getDevices() { return ((await api("/me/player/devices"))?.devices || []).filter(d => d.id && !d.is_restricted); }
+async function readyDevice() {
+  startPlayer();
+  for (let i = 0; i < 48 && !deviceId; i++) { if (i === 24) player?.connect(); await wait(250); }
+  if (!deviceId) throw new Error("The player did not start. Check the internet and try again.");
+  return deviceId;
+}
+// Phones only allow sound that begins with a tap, so this must run directly inside the tap.
+const allowSound = () => { player?.activateElement(); };
 
-// job: { body, uri, shuffle } - body goes to Spotify, uri is the page opened if Spotify must be woken.
-async function play(job) {
-  store.set("last", job);
+// choice: { body, fallback, uris, titles }. body goes to Spotify; uris and titles are all that may play.
+async function play(choice, change = {}) {
+  allowSound();
   toast("Starting…");
   try {
-    const devices = await getDevices(), d = chooseDevice(devices);
-    if (!d) return askDevice(job, devices);
-    await playOn(d, job);
+    const id = await readyDevice();
+    job = choice; store.set("last", job); finished = false; switchingUntil = Date.now() + 8000;
+    const send = async body => {
+      for (let i = 0; ; i++) {
+        try { return await api("/me/player/play?device_id=" + encodeURIComponent(id), { method: "PUT", body: { ...body, ...change } }); }
+        catch (e) { if (e.status !== 404 || i === 3) throw e; await wait(900); } // Spotify can take a moment to notice a new player
+      }
+    };
+    try { await send(choice.body); }
+    catch (e) { if (!choice.fallback || !(e.status >= 400) || e.status === 429) throw e; await send(choice.fallback); }
+    mustStart = false;
+    $("toast").classList.remove("on");
+    await wait(900);
+    const s = await player.getCurrentState();
+    // Songs must come in the order shown and stop at the end.
+    if (s?.shuffle) await api("/me/player/shuffle?state=false&device_id=" + encodeURIComponent(id), { method: "PUT" }).catch(() => {});
+    if (s?.repeat_mode) await api("/me/player/repeat?state=off&device_id=" + encodeURIComponent(id), { method: "PUT" }).catch(() => {});
   } catch (e) { toast(e.message); }
 }
-async function playOn(device, job) {
-  store.set("device", { id: device.id, name: device.name, type: device.type });
-  const q = "?device_id=" + encodeURIComponent(device.id);
-  try {
-    try { await api("/me/player/play" + q, { method: "PUT", body: job.body }); }
-    catch (e) {
-      if (!job.fallback || e.status === 404 || !(e.status >= 400)) throw e;
-      await api("/me/player/play" + q, { method: "PUT", body: job.fallback });
-    }
-  } catch (e) {
-    if (e.status === 404) return askDevice(job, []);
-    throw e;
-  }
-  store.del("pending");
-  if ($("sheet").open) $("sheet").close();
-  $("toast").classList.remove("on");
-  // Tracks must come in the order shown, even if shuffle was left on in Spotify.
-  await api("/me/player/shuffle" + q + "&state=false", { method: "PUT" }).catch(() => {});
-  await wait(600); await poll();
-}
-function askDevice(job, devices) {
-  $("toast").classList.remove("on");
-  store.set("pending", { job, at: Date.now() });
-  const s = $("sheet");
-  s.replaceChildren(
-    h("h2", { id: "sheet-title" }, "Wake up Spotify"),
-    h("p", {}, "Spotify makes the sound, and it is asleep. Open it, then come straight back here. Your choice starts by itself."),
-    h("div", { class: "actions" },
-      h("a", { class: "btn main", href: job.uri }, "Open Spotify"),
-      h("button", { class: "btn", onclick: () => { store.del("pending"); s.close(); } }, "Not now")),
-    devices.length ? h("h2", { style: "margin-top:1.5rem" }, "Or play on") : "",
-    h("ul", { class: "rows" }, devices.map(d => h("li", {}, h("button", { class: "row", onclick: () => playOn(d, job).catch(e => toast(e.message)) },
-      h("span", { class: "grow" }, h("strong", { dir: "auto" }, d.name), h("span", { class: "soft small" }, d.type)))))));
-  if (!s.open) s.showModal();
-}
-// After she comes back from waking Spotify, start what she had tapped.
-let resuming = false;
-async function resumePending() {
-  const p = store.get("pending");
-  if (!p || resuming) return;
-  if (Date.now() - p.at > 10 * 60000) return store.del("pending");
-  resuming = true;
-  try {
-    for (let i = 0; i < 4 && store.get("pending"); i++) {
-      const devices = await getDevices(), d = chooseDevice(devices);
-      if (d) { await playOn(d, p.job); return; }
-      if (i === 3) askDevice(p.job, devices);
-      await wait(1200);
-    }
-  } catch (e) { toast(e.message); } finally { resuming = false; }
+// Carry on from where the bar stands, for example after the app was closed.
+function playAgain() {
+  if (!job) return;
+  if (finished || !now) return play(job);
+  const i = Math.max(0, job.uris.indexOf(now.item.uri) >= 0 ? job.uris.indexOf(now.item.uri) : job.titles.indexOf(now.item.name));
+  const at = { position_ms: Math.floor(position()) };
+  return job.body.uris ? play(job, job.fallback ? at : { uris: job.uris.slice(i), ...at }) : play(job, { offset: { position: i }, ...at });
 }
 
-const position = () => !now ? 0 : Math.min(now.item.duration_ms, now.progress_ms + (now.is_playing ? Date.now() - nowAt : 0));
-async function poll() {
-  clearTimeout(pollTimer);
-  if (document.hidden || !store.get("token")) return;
-  try {
-    const s = await api("/me/player?additional_types=track,episode");
-    now = s?.item ? s : null; nowAt = Date.now();
-  } catch (e) { if (e.status === 401) return; }
-  drawPlayer();
-  // Look again when this track should be over, and otherwise only now and then.
-  const left = now?.is_playing ? now.item.duration_ms - position() + 1200 : Infinity;
-  clearTimeout(pollTimer);
-  pollTimer = setTimeout(poll, Math.max(1500, Math.min(left, now?.is_playing ? 20000 : 60000)));
-}
-async function command(path, method, guess) {
-  if (guess && now) { guess(); drawPlayer(); }
-  try { await api("/me/player/" + path, { method }); await wait(500); }
-  catch (e) {
-    if (e.status === 404 && store.get("last")) return play(store.get("last"));
-    if (e.status !== 403) toast(e.message); // 403: already in that state, or nothing to skip to
+function onState(s) {
+  const t = s?.track_window?.current_track;
+  if (!t) { if (now?.is_playing) { now.progress_ms = position(); now.is_playing = false; } mustStart = true; return keepNow(); }
+  if (!job || !(job.uris.includes(t.uri) || job.titles.includes(t.name))) {
+    if (Date.now() < switchingUntil) return; // still the previous song, on its way out
+    // Spotify went on to something she did not choose.
+    if (!s.paused) player.pause();
+    if (now) { now.is_playing = false; now.progress_ms = 0; }
+    if (!finished) toast("That was the last one.");
+    finished = mustStart = true;
+    return keepNow();
   }
-  await poll();
+  switchingUntil = 0; mustStart = false; finished = false;
+  now = { item: { uri: t.uri, type: t.type, name: t.name, duration_ms: s.duration || t.duration_ms || 0, artists: t.artists, album: t.album && { name: t.album.name }, images: t.album?.images }, progress_ms: s.position, is_playing: !s.paused };
+  nowAt = Date.now();
+  keepNow();
 }
-const seek = ms => { ms = Math.round(Math.max(0, Math.min(ms, now.item.duration_ms - 1000)));
-  return command("seek?position_ms=" + ms, "PUT", () => { now.progress_ms = ms; nowAt = Date.now(); }); };
-const toggle = () => now.is_playing
-  ? command("pause", "PUT", () => { now.progress_ms = position(); now.is_playing = false; })
-  : command("play", "PUT", () => { nowAt = Date.now(); now.is_playing = true; });
+function keepNow() { if (now) store.set("now", { ...now, progress_ms: position() }); drawPlayer(); }
+
+const position = () => !now ? 0 : Math.min(now.item.duration_ms, now.progress_ms + (now.is_playing ? Date.now() - nowAt : 0));
+const seek = ms => {
+  now.progress_ms = Math.round(Math.max(0, Math.min(ms, now.item.duration_ms - 1000))); nowAt = Date.now(); keepNow();
+  if (!mustStart) player.seek(now.progress_ms);
+};
+const step = way => { if (mustStart) return playAgain(); allowSound(); return way > 0 ? player.nextTrack() : player.previousTrack(); };
+async function toggle() {
+  if (mustStart) return playAgain();
+  allowSound();
+  if (now.is_playing) { now.progress_ms = position(); now.is_playing = false; drawPlayer(); return player.pause(); }
+  now.is_playing = true; nowAt = Date.now(); drawPlayer();
+  await player.resume();
+}
+async function checkPlayer() { // after the phone was locked or the app was in the background
+  if (!player || mustStart) return;
+  const s = await player.getCurrentState();
+  if (Date.now() > switchingUntil) onState(s);
+}
 
 function drawPlayer() {
   const bar = $("bar"), full = $("player");
   document.querySelectorAll("[data-uri]").forEach(el => el.setAttribute("aria-current", String(isNow(el.dataset.uri))));
   if (!now) { bar.hidden = true; if (full.open) full.close(); return; }
-  const it = now.item, ep = it.type === "episode", images = ep ? (it.images?.length ? it.images : it.show?.images) : it.album?.images;
-  const by = ep ? it.show?.name || "" : names(it.artists), playing = now.is_playing;
+  const it = now.item, ep = it.type === "episode", images = it.images;
+  const by = (ep && it.album?.name) || names(it.artists), playing = now.is_playing;
   const btn = cls => iconBtn(playing ? "pause" : "play", playing ? "Pause" : "Play", toggle, cls);
   const focus = document.activeElement?.getAttribute("aria-label"), host = [bar, full].find(x => x.contains(document.activeElement));
   bar.hidden = false;
@@ -260,15 +267,17 @@ function drawPlayer() {
     h("div", { class: "times small soft" }, h("span", { class: "at" }, clock(position())), h("span", {}, clock(it.duration_ms))),
     h("div", { class: "controls" },
       ep ? h("button", { class: "icon skip", "aria-label": "Back 15 seconds", onclick: () => seek(position() - 15000) }, "−15")
-         : iconBtn("prev", "Previous", () => command("previous", "POST")),
+         : iconBtn("prev", "Previous", () => step(-1)),
       btn("big"),
       ep ? h("button", { class: "icon skip", "aria-label": "Forward 30 seconds", onclick: () => seek(position() + 30000) }, "+30")
-         : iconBtn("next", "Next", () => command("next", "POST"))),
-    h("p", { class: "small soft" }, now.device ? "Playing on " + now.device.name + ". " : "", spotifyLink(it, "From Spotify"))));
+         : iconBtn("next", "Next", () => step(1))),
+    h("p", { class: "small soft" }, spotifyLink({ external_urls: { spotify: "https://open.spotify.com/" + it.uri.split(":").slice(1).join("/") } }, "From Spotify"))));
   if (host && focus) [...host.querySelectorAll("[aria-label]")].find(x => x.getAttribute("aria-label") === focus || (/^(Play|Pause)$/.test(focus) && /^(Play|Pause)$/.test(x.getAttribute("aria-label"))))?.focus();
 }
-const isNow = uri => !!now && (now.item.uri === uri || now.item.linked_from?.uri === uri);
+const isNow = uri => !!now && now.item.uri === uri;
+let beat = 0;
 setInterval(() => {
+  if (now?.is_playing && ++beat % 5 === 0) store.set("now", { ...now, progress_ms: position() }); // so closing the app loses no place
   const full = $("player"), r = full.open && full.querySelector("input[type=range]");
   if (r && now?.is_playing && !r.dataset.held) { r.value = position(); full.querySelector(".at").textContent = clock(position()); }
 }, 1000);
@@ -283,7 +292,7 @@ function setupScreen() {
   const box = h("input", { id: "cid", autocomplete: "off", autocapitalize: "off", spellcheck: "false" });
   return [h("h1", {}, "Connect your shelf"),
     h("ol", { class: "steps" },
-      h("li", {}, "Open ", h("a", { href: "https://developer.spotify.com/dashboard", target: "_blank", rel: "noopener" }, "Spotify's developer page"), " and create an app. Choose Web API."),
+      h("li", {}, "Open ", h("a", { href: "https://developer.spotify.com/dashboard", target: "_blank", rel: "noopener" }, "Spotify's developer page"), " and create an app. Choose Web API and Web Playback SDK."),
       h("li", {}, "Copy this address into Redirect URIs: ", h("code", {}, REDIRECT)),
       h("li", {}, "Copy the Client ID it gives you and paste it here. Leave the client secret alone.")),
     h("label", { for: "cid" }, "Client ID"), box,
@@ -348,13 +357,13 @@ function artistScreen(id) {
   show("album");
   const mix = h("button", { class: "btn main", onclick: async () => {
     if (!list.seen.length) return toast("Nothing to shuffle here yet.");
-    mix.disabled = true;
+    mix.disabled = true; allowSound();
     try {
       const some = shuffle(list.seen).slice(0, 4);
       const lists = await Promise.all(some.map(al => page(`/albums/${al.id}/tracks`)));
-      const uris = shuffle(lists.flatMap(p => p.items).filter(t => t?.uri && t.is_playable !== false && t.artists.some(x => x.id === id)).map(t => t.uri)).slice(0, 50);
+      const songs = shuffle(lists.flatMap(p => p.items).filter(t => t?.uri && t.is_playable !== false && t.artists.some(x => x.id === id))).slice(0, 50), uris = songs.map(t => t.uri);
       if (!uris.length) toast("Nothing to shuffle here yet.");
-      else await play({ body: { uris }, uri: "spotify:album:" + some[0].id });
+      else await play({ body: { uris }, uris, titles: songs.map(t => t.name) });
     } catch (e) { toast(e.message); }
     mix.disabled = false;
   } }, "Shuffle some songs");
@@ -375,7 +384,7 @@ async function albumScreen(id, artistId) {
     tracks.push(...p.items);
     if (!p.next) break;
   }
-  const from = i => play({ body: { context_uri: "spotify:album:" + id, offset: { position: i } }, uri: "spotify:album:" + id });
+  const from = i => play({ body: { context_uri: "spotify:album:" + id, offset: { position: i } }, uris: tracks.map(t => t.uri), titles: tracks.map(t => t.name) });
   return [backBtn("/artist/" + artistId),
     h("div", { class: "hero" }, cover(pic(al.images)), h("div", {}, h("h1", { dir: "auto" }, al.name),
       h("p", { class: "soft", dir: "auto" }, names(al.artists)), h("p", { class: "soft small" }, (al.release_date || "").slice(0, 4)))),
@@ -398,7 +407,7 @@ function showScreen(id) {
     const time = done ? "Finished" : at > 0 ? mins(e.duration_ms - at) + " left" : mins(e.duration_ms);
     return h("li", {}, h("button", { class: "row", "data-uri": e.uri, "aria-current": String(isNow(e.uri)), disabled: e.is_playable === false,
       // One episode only, so nothing rolls on to the next by itself.
-      onclick: () => play({ body: { uris: [e.uri], position_ms: done ? 0 : at }, fallback: { context_uri: "spotify:show:" + id, offset: { uri: e.uri }, position_ms: done ? 0 : at }, uri: e.uri }) },
+      onclick: () => play({ body: { uris: [e.uri], position_ms: done ? 0 : at }, fallback: { context_uri: "spotify:show:" + id, offset: { uri: e.uri }, position_ms: done ? 0 : at }, uris: [e.uri], titles: [e.name] }) },
       h("span", { class: "grow" }, h("strong", { dir: "auto" }, e.name), h("span", { class: "soft small" }, [date, time].filter(Boolean).join(" · ")),
         e.description && h("span", { class: "small desc", dir: "auto" }, e.description))));
   }, "No episodes yet.");
@@ -447,14 +456,12 @@ function editScreen() {
     } catch (e) { out.replaceChildren(); toast(e.message); }
   }
   drawMine();
-  const dev = store.get("device");
   return [backBtn("/"), h("h1", {}, "Change the shelf"),
     h("label", { for: "q" }, "Find an artist or podcast"), box, h("p", { class: "small soft", style: "margin-top:.4rem" }, "You can also paste a Spotify link."),
     h("div", { class: "actions" }, h("button", { class: "btn main", onclick: find }, "Search")), out, mine,
     h("h2", {}, "This phone"),
     h("div", { class: "actions", style: "margin-top:0" },
-      dev && h("button", { class: "btn", onclick: e => { store.del("device"); e.target.remove(); toast("Next time you play, you can choose where."); } }, "Stop using " + dev.name),
-      h("button", { class: "btn", onclick: () => { store.del("token"); now = null; drawPlayer(); go("/"); render(); } }, "Sign out"))];
+      h("button", { class: "btn", onclick: () => { player?.disconnect(); player = deviceId = now = job = null; mustStart = true; ["token", "now", "last"].forEach(store.del); drawPlayer(); go("/"); render(); } }, "Sign out"))];
 }
 
 /* ---------- routing ---------- */
@@ -487,13 +494,12 @@ addEventListener("hashchange", async () => {
   await render(); scrollTo(0, back ? scrolls.get(here) || 0 : 0);
   $("view").focus({ preventScroll: true });
 });
-document.addEventListener("visibilitychange", () => { if (!document.hidden) { poll(); resumePending(); } });
-$("sheet").addEventListener("cancel", () => store.del("pending"));
+document.addEventListener("visibilitychange", () => { if (!document.hidden) checkPlayer(); });
 
 (async () => {
   await finishSignIn();
   await render();
-  poll(); resumePending();
+  startPlayer();
   navigator.storage?.persist?.().catch(() => {});
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
 })();
