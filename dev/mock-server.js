@@ -26,14 +26,16 @@ const tick = () => { const p = S.player; if (!p?.is_playing) return;
   if (S.queue[S.i]) p.item = find(S.queue[S.i]);
   else if (S.autoplay) p.item = { uri: "spotify:track:unwanted", name: "Something Spotify picked", type: "track", duration_ms: 200000, artists: [{ name: "Stranger" }], album: albums[30] };
   else { S.i = 0; p.item = find(S.queue[0]); p.is_playing = false; } };
-// A stand-in for Spotify's web player script, driven by this server.
-const SDK = `window.Spotify={Player:class{constructor(o){this.o=o;this.l={}}addListener(n,f){(this.l[n]??=[]).push(f);return true}
+// A stand-in for Spotify's web player script, driven by this server. Like the real one, only the first player made per
+// loaded script becomes ready. mute: how many registrations fail without a word. hang: how many loaded scripts never connect.
+const SDK = `(()=>{let first=null,hang=null;const f=document.createElement("iframe");f.alt="Audio Playback Container";f.setAttribute("alt",f.alt);f.style.display="none";document.body.append(f);window.Spotify={Player:class{constructor(o){this.o=o;this.l={}}addListener(n,f){(this.l[n]??=[]).push(f);return true}
 emit(n,v){(this.l[n]||[]).forEach(f=>f(v))}cmd(c){return fetch("/sdk/"+c,{method:"POST"}).then(r=>r.json())}
-async connect(){this.o.getOAuthToken(()=>{});await this.cmd("connect");this.emit("ready",{device_id:"web"});let last="";
+async connect(){this.o.getOAuthToken(()=>{});first??=this;hang??=(await this.cmd("hang")).yes;if(hang)return new Promise(()=>{});
+const r=await this.cmd("register");if(r.deny){this.emit(r.deny,{message:"pretend refusal"});return true}if(first!==this||r.mute)return true;await this.cmd("connect");this.emit("ready",{device_id:"web"});let last="";
 this.t??=setInterval(async()=>{const s=await this.getCurrentState(),k=s&&s.track_window.current_track.uri+s.paused;if(k&&k!==last){last=k;this.emit("player_state_changed",s)}},150);return true}
-disconnect(){clearInterval(this.t)}activateElement(){window.__activated=(window.__activated||0)+1;return Promise.resolve()}
+disconnect(){clearInterval(this.t);this.t=null}activateElement(){window.__activated=(window.__activated||0)+1;return Promise.resolve()}
 getCurrentState(){return this.cmd("state")}pause(){return this.cmd("pause")}resume(){return this.cmd("resume")}seek(m){return this.cmd("seek?ms="+m)}nextTrack(){return this.cmd("next")}previousTrack(){return this.cmd("prev")}}};
-setTimeout(()=>window.onSpotifyWebPlaybackSDKReady());`;
+setTimeout(()=>window.onSpotifyWebPlaybackSDKReady())})();`;
 const find = uri => { const i = uri.split(":")[2];
   for (const al of albums) { const t = tracksOf(al).find(x => x.id === i); if (t) return { ...t, album: al, ...link("track", i) }; }
   for (const s of shows) { const e = episodesOf(s).find(x => x.id === i); if (e) return { ...e, show: s, ...link("episode", i) }; } };
@@ -51,6 +53,8 @@ http.createServer(async (req, res) => {
     return res.end(`window.SHELF_CONFIG={clientId:${JSON.stringify(q.get("c") ?? "a".repeat(32))},apiBase:"/v1",accountsBase:"/accounts"${process.env.REAL_SDK ? "" : ',sdkUrl:"/sdk.js"'}};`); }
   if (p === "/sdk.js") { res.writeHead(200, { "Content-Type": "text/javascript" }); return res.end(SDK); }
   if (p.startsWith("/sdk/")) { tick(); const c = p.slice(5), pl = S.player;
+    if (c === "hang") return send({ yes: S.hang > 0 && !!S.hang-- });
+    if (c === "register") return send({ mute: S.mute > 0 && !!S.mute--, deny: S.deny });
     if (c === "connect") { S.devices = [{ id: "web", name: "Our Shelf", type: "Computer", is_active: true }]; if (!S.keep) S.player = null; }
     else if (pl && c === "pause") pl.is_playing = false;
     else if (pl && c === "resume") { pl.is_playing = true; S.at = Date.now(); }

@@ -51,7 +51,7 @@ const clock = ms => { const s = Math.max(0, Math.floor(ms / 1000)), m = Math.flo
 const mins = ms => { const m = Math.max(1, Math.round(ms / 60000)); return m < 60 ? m + " min" : Math.floor(m / 60) + " hr" + (m % 60 ? " " + m % 60 + " min" : ""); };
 const wait = ms => new Promise(r => setTimeout(r, ms));
 let toastTimer;
-function toast(msg) { const t = $("toast"); t.textContent = msg; t.classList.add("on"); clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove("on"), 4500); }
+function toast(msg, ms = 4500) { const t = $("toast"); t.textContent = msg; t.classList.add("on"); clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove("on"), ms); }
 
 /* ---------- signing in (PKCE: no secret anywhere) ---------- */
 const clientId = () => CFG.clientId || store.get("clientId", "");
@@ -166,42 +166,67 @@ function unapprove(type, id) { const l = shelf(); l[type] = l[type].filter(x => 
 // now: what the bar shows. job: what she chose, so nothing outside it gets played.
 let now = store.get("now"), nowAt = 0, job = store.get("last"), player = null, deviceId = null;
 let mustStart = true;   // the web player has nothing loaded, so Play has to send the choice again
-let finished = false, switchingUntil = 0, trouble = ""; // trouble: the last thing Spotify's player complained about
+let finished = false, switchingUntil = 0;
 if (now) now.is_playing = false;
 if (!job?.uris) job = now = null; // saved by an older version
+let refused = "", trouble = "";  // refused: why the player cannot start. trouble: the last thing that went wrong while playing
+let linked = null, linkedAt = 0; // whether the player reached Spotify, and since when
+let starting = null, newToken = false, playTurn = 0;
+const notes = [];                // what the player did, for the player check
+const note = t => { notes.push((performance.now() / 1000).toFixed(1) + "s " + t); if (notes.length > 25) notes.shift(); };
 
-function startPlayer() {
+// Spotify's script keeps one hidden frame, and only the first player made in that frame ever becomes ready. It also says
+// nothing when Spotify's server turns the player away. So a quiet player is reconnected, never replaced by a second one,
+// and a truly fresh start loads the script and its frame again.
+function loadPlayer() {
   if (player || !store.get("token")) return;
   const make = () => {
     if (player || !store.get("token")) return;
-    player = new Spotify.Player({ name: "Our Shelf", volume: 1, enableMediaSession: true,
-      getOAuthToken: cb => { accessToken().then(cb, e => toast(e.message)); } });
-    const on = (name, fn) => player.addListener(name, fn);
-    const problem = (name, advice) => on(name, e => { trouble = name.replace("_", " ") + (e?.message ? ": " + e.message : ""); toast(advice + " (" + trouble + ")"); });
-    on("ready", e => { deviceId = e.device_id; trouble = ""; });
-    on("not_ready", () => { deviceId = null; mustStart = true; });
+    note("script loaded");
+    const p = player = new Spotify.Player({ name: "Our Shelf", volume: 1, enableMediaSession: true,
+      getOAuthToken: cb => { note("asked for the sign-in"); const force = newToken; newToken = false; accessToken(force).then(cb, e => { refused = e.message; note("sign-in failed: " + e.message); }); } });
+    const on = (name, fn) => p.addListener(name, e => { if (player === p) fn(e); });
+    const problem = (name, advice) => on(name, e => { const why = name.replace("_", " ") + (e?.message ? ": " + e.message : ""); note(why); if (!deviceId) refused = advice + " (" + why + ")"; });
+    on("ready", e => { note("ready"); deviceId = e.device_id; refused = ""; });
+    on("not_ready", () => { note("not ready"); deviceId = null; mustStart = true; });
     on("player_state_changed", onState);
-    on("autoplay_failed", () => { if (now) { now.is_playing = false; drawPlayer(); } toast("Tap play to start."); });
+    on("autoplay_failed", () => { note("needs a tap"); if (now) { now.is_playing = false; drawPlayer(); } toast("Tap play to start.", 15000); });
     problem("initialization_error", "This browser cannot play Spotify. Try Safari on iPhone or Chrome on Android.");
     problem("authentication_error", "Spotify did not accept the sign-in for playing. Sign out and in again.");
     problem("account_error", "Playing needs a Spotify Premium account.");
-    problem("playback_error", "Spotify could not play that one.");
-    player.connect();
+    on("authentication_error", () => { newToken = true; });
+    on("playback_error", e => { trouble = "playback error: " + e?.message; note(trouble); toast("Spotify could not play that one. (" + trouble + ")", 15000); });
+    connect();
   };
   if (window.Spotify) return make();
   window.onSpotifyWebPlaybackSDKReady = make;
-  if (!document.querySelector("script[data-sdk]")) document.head.append(h("script", { src: CFG.sdkUrl || "https://sdk.scdn.co/spotify-player.js", "data-sdk": "1", onerror: e => { e.target.remove(); trouble = "Spotify's player could not be downloaded"; } }));
+  document.head.append(h("script", { src: CFG.sdkUrl || "https://sdk.scdn.co/spotify-player.js", "data-sdk": "1", onerror: () => { refused = "Spotify's player could not be downloaded."; note("download failed"); } }));
 }
-function restartPlayer() { player?.disconnect(); player = deviceId = null; mustStart = true; startPlayer(); }
-async function readyDevice() {
-  startPlayer();
-  // Slow phones need time. Halfway through, start the player afresh once.
-  for (let i = 0; i < 100 && !deviceId; i++) {
-    if (i === 16) toast("Still starting the player…");
-    if (i === 50) restartPlayer();
+function connect() {
+  const p = player, at = linkedAt = Date.now(); linked = null;
+  p.connect().then(ok => { if (player !== p || linkedAt !== at) return; linked = !!ok; linkedAt = Date.now(); note(ok ? "connected" : "could not connect"); });
+}
+function reconnect() { note("reconnecting"); player.disconnect(); connect(); }
+function reloadPlayer() {
+  note("starting over");
+  player?.disconnect(); player = deviceId = linked = null; mustStart = true; refused = "";
+  document.querySelectorAll('script[data-sdk], iframe[alt="Audio Playback Container"]').forEach(x => x.remove());
+  delete window.Spotify;
+  loadPlayer();
+}
+const readyDevice = () => starting ??= getReady().finally(() => { starting = null; });
+async function getReady() {
+  let reloaded = false;
+  loadPlayer();
+  for (let i = 0; i < 180 && !deviceId; i++) { // 45 seconds
+    const quiet = Date.now() - linkedAt;
+    if (!store.get("token")) throw new Error("Please sign in to Spotify again.");
+    if ((refused || i === 80) && !reloaded) { reloaded = true; reloadPlayer(); }
+    else if (refused) break;
+    else if (player && (linked ? quiet > 4000 : linked === false && quiet > 1500)) reconnect();
     await wait(250);
   }
-  if (!deviceId) throw new Error("The player did not start. " + (trouble ? "Reason: " + trouble : "Open Change what's here and tap Check the player."));
+  if (!deviceId) throw new Error("The player did not start. " + (refused || "Spotify did not answer. Open Change what's here and tap Check the player."));
   return deviceId;
 }
 // Phones only allow sound that begins with a tap, so this must run directly inside the tap.
@@ -210,9 +235,12 @@ const allowSound = () => { player?.activateElement(); };
 // choice: { body, fallback, uris, titles }. body goes to Spotify; uris and titles are all that may play.
 async function play(choice, change = {}) {
   allowSound();
-  toast("Starting…");
+  const mine = ++playTurn;
+  toast(deviceId ? "Starting…" : "Starting the player…", 60000); // stays until it plays or says why not
+  const slow = setTimeout(() => mine === playTurn && toast("Still starting the player. The first time can take up to a minute…", 60000), 6000);
   try {
-    const id = await readyDevice();
+    let id = await readyDevice();
+    if (mine !== playTurn) return; // she tapped something else while waiting
     job = choice; store.set("last", job); finished = false; switchingUntil = Date.now() + 8000;
     const send = async body => {
       for (let i = 0; ; i++) {
@@ -221,6 +249,7 @@ async function play(choice, change = {}) {
           if (e.status !== 404 || i === 5) throw e;
           await wait(900); // Spotify can take a moment to notice a new player
           if (i === 1) await api("/me/player", { method: "PUT", body: { device_ids: [id] } }).catch(() => {}); // or needs telling
+          if (i === 3) { deviceId = null; reconnect(); id = await readyDevice(); } // or has forgotten it, for example after the phone slept
         }
       }
     };
@@ -233,7 +262,10 @@ async function play(choice, change = {}) {
     // Songs must come in the order shown and stop at the end.
     if (s?.shuffle) await api("/me/player/shuffle?state=false&device_id=" + encodeURIComponent(id), { method: "PUT" }).catch(() => {});
     if (s?.repeat_mode) await api("/me/player/repeat?state=off&device_id=" + encodeURIComponent(id), { method: "PUT" }).catch(() => {});
-  } catch (e) { if (deviceId) trouble = "play " + (e.status || "") + " " + e.message; toast(e.message); }
+  } catch (e) {
+    trouble = "play: " + (e.status || "") + " " + e.message; note(trouble);
+    if (mine === playTurn) toast(e.message, 30000);
+  } finally { clearTimeout(slow); }
 }
 // Carry on from where the bar stands, for example after the app was closed.
 function playAgain() {
@@ -459,12 +491,12 @@ const notHere = () => [backBtn("/"), h("h1", {}, "Not on your shelf"), h("p", { 
 
 // A short report that can be sent to whoever looks after the app.
 async function checkPlayerReport(box) {
-  box.replaceChildren(h("p", { class: "soft" }, "Checking… this can take half a minute."));
+  box.replaceChildren(h("p", { class: "soft" }, "Checking… this can take up to a minute."));
   const can = async (sys, types) => { try { await navigator.requestMediaKeySystemAccess(sys, [{ initDataTypes: types, audioCapabilities: [{ contentType: 'audio/mp4; codecs="mp4a.40.2"' }] }]); return true; } catch { return false; } };
   const drm = [await can("com.widevine.alpha", ["cenc"]) && "Widevine", await can("com.apple.fps.1_0", ["sinf", "skd", "cenc"]) && "FairPlay"].filter(Boolean);
   let started = "yes"; try { await readyDevice(); } catch { started = "NO"; }
   const text = ["Our Shelf player check", "Protected music supported: " + (drm.join(", ") || "NO"), "Spotify's player downloaded: " + (window.Spotify ? "yes" : "NO"), "Player started: " + started,
-    "Spotify's complaint: " + (trouble || "none"), "Opened from: " + (matchMedia("(display-mode: standalone)").matches || navigator.standalone ? "Home Screen icon" : "browser"), "Browser: " + navigator.userAgent].join("\n");
+    "Spotify's complaint: " + (refused || trouble || "none"), "Steps: " + notes.join(", "), "App version: 5", "Opened from: " + (matchMedia("(display-mode: standalone)").matches || navigator.standalone ? "Home Screen icon" : "browser"), "Browser: " + navigator.userAgent].join("\n");
   box.replaceChildren(h("p", { style: "white-space:pre-wrap;overflow-wrap:anywhere" }, text),
     h("div", { class: "actions" }, h("button", { class: "btn main", onclick: () => navigator.clipboard.writeText(text).then(() => toast("Copied."), () => toast("Take a screenshot instead.")) }, "Copy this")));
 }
@@ -509,7 +541,7 @@ function editScreen() {
     h("h2", {}, "This phone"),
     h("div", { class: "actions", style: "margin-top:0" },
       h("button", { class: "btn", onclick: () => checkPlayerReport(report) }, "Check the player"),
-      h("button", { class: "btn", onclick: () => { player?.disconnect(); player = deviceId = now = job = null; mustStart = true; ["token", "now", "last"].forEach(store.del); drawPlayer(); go("/"); render(); } }, "Sign out")), report];
+      h("button", { class: "btn", onclick: () => { player?.disconnect(); player = deviceId = now = job = null; mustStart = true; playTurn++; ["token", "now", "last"].forEach(store.del); drawPlayer(); go("/"); render(); } }, "Sign out")), report];
 }
 
 /* ---------- routing ---------- */
@@ -542,12 +574,12 @@ addEventListener("hashchange", async () => {
   await render(); scrollTo(0, back ? scrolls.get(here) || 0 : 0);
   $("view").focus({ preventScroll: true });
 });
-document.addEventListener("visibilitychange", () => { if (!document.hidden) checkPlayer(); });
+document.addEventListener("visibilitychange", () => { if (document.hidden) return; checkPlayer(); if (store.get("token") && !deviceId) readyDevice().catch(() => {}); });
 
 (async () => {
   await finishSignIn();
   await render();
-  startPlayer();
+  if (store.get("token")) readyDevice().catch(() => {}); // ready before the first tap
   navigator.storage?.persist?.().catch(() => {});
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
 })();
