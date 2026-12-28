@@ -21,7 +21,8 @@ The music plays inside this app, through Spotify's official web player. The phon
 - When an album ends, Spotify may try to continue with its own choices. The app pauses it.
 - On a locked phone, a playing song or episode should continue, but moving on to the next song may wait until the app is opened. This depends on the phone.
 - Spotify's web player asks for permission to see the account's email and subscription. The app never reads them.
-- The approved list is stored only on that phone. *Change what's here > Copy the whole list* makes a backup; paste it into the search box to restore it or to fill a second phone.
+- The approved list is stored only on that phone. *Change what's here > Copy the whole list* makes a backup. Copy it on another phone and tap *Paste our list* on the empty shelf, or paste it into the search box.
 - If two people share one Spotify account, only one can listen at a time.
+- Signing in lasts up to 180 days on each phone. On iPhone, sign in from the Home Screen icon: Safari and the icon keep separate sign-ins and lists.
 - Personal Spotify apps allow the owner plus five other people.
 - Music and podcasts both come from Spotify because its rules forbid mixing its content with other services.

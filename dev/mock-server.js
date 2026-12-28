@@ -63,6 +63,7 @@ http.createServer(async (req, res) => {
   if (p === "/accounts/authorize") { S.challenge = q.get("code_challenge"); S.redirect = q.get("redirect_uri"); S.scope = q.get("scope");
     res.writeHead(302, { Location: `${S.redirect}?code=abc&state=${encodeURIComponent(q.get("state"))}` }); return res.end(); }
   if (p === "/accounts/api/token") { const f = new URLSearchParams(body);
+    if (f.get("grant_type") === "refresh_token") await new Promise(r => setTimeout(r, 300)); // like a real network
     if (f.get("grant_type") === "refresh_token") return f.get("refresh_token") === S.refresh ? send(grant()) : send({ error: "invalid_grant", error_description: "Refresh token revoked" }, 400);
     const ok = crypto.createHash("sha256").update(f.get("code_verifier") || "").digest("base64url") === S.challenge && f.get("redirect_uri") === S.redirect;
     return ok ? send(grant()) : send({ error: "invalid_grant", error_description: "code_verifier was incorrect" }, 400); }

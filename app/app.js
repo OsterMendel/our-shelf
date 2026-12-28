@@ -84,14 +84,25 @@ async function finishSignIn() {
   catch (e) { toast(e.message); }
 }
 let refreshing;
+// Spotify replaces the sign-in each time it is renewed. If the app is open twice, only one copy may renew it.
+function renew(old) {
+  const run = async () => {
+    await wait(200); // what the other copy just saved can take a moment to show up here
+    const t = store.get("token");
+    if (!t) throw signedOut();
+    if (t.access === old) await tokenRequest({ grant_type: "refresh_token", refresh_token: t.refresh });
+  };
+  return navigator.locks ? navigator.locks.request("shelf-sign-in", run) : run();
+}
 async function accessToken(force) {
   const t = store.get("token");
   if (!t) throw signedOut();
   if (!force && t.until > Date.now()) return t.access;
-  refreshing ||= tokenRequest({ grant_type: "refresh_token", refresh_token: t.refresh }).finally(() => { refreshing = null; });
+  refreshing ||= renew(t.access).finally(() => { refreshing = null; });
   try { await refreshing; } catch (e) {
-    if (e.code === "invalid_grant") throw signedOut();
-    throw e;
+    if (e.code !== "invalid_grant") throw e;
+    await wait(800); // sign out only if no other copy has renewed it meanwhile
+    if ((store.get("token")?.access ?? t.access) === t.access) throw signedOut();
   }
   return store.get("token").access;
 }
@@ -131,6 +142,23 @@ function approve(type, item) {
   const l = shelf(), entry = { id: item.id, name: item.name, image: pic(item.images) }, i = l[type].findIndex(x => x.id === item.id);
   if (i < 0) l[type].push(entry); else l[type][i] = entry;
   store.set("list", l);
+}
+// Adds every Spotify artist or podcast link found in a text. Returns null if there are none.
+async function addLinks(text) {
+  const links = [...new Map([...text.matchAll(/(artist|show)[/:]([A-Za-z0-9]{22})/g)].map(m => [m[0].replace("/", ":"), m])).values()];
+  if (!links.length) return null;
+  let ok = 0;
+  for (const [, type, id] of links) { try { approve(type, await api(`/${type}s/${id}`)); ok++; } catch (e) { if (e.status !== 404 && e.status !== 400) throw e; } }
+  return ok === links.length ? `Added ${ok}.` : `Added ${ok} of ${links.length}. The others were not found.`;
+}
+async function pasteList(e) {
+  let text;
+  try { text = await navigator.clipboard.readText(); }
+  catch { go("/edit"); return toast("Press and hold the search box, choose Paste, then tap Search."); }
+  const btn = e.target; btn.disabled = true; btn.textContent = "Adding…";
+  try { toast(await addLinks(text) || "Copy the list first, then tap this again."); }
+  catch (err) { toast(err.message); }
+  render();
 }
 function unapprove(type, id) { const l = shelf(); l[type] = l[type].filter(x => x.id !== id); store.set("list", l); }
 
@@ -309,12 +337,13 @@ const signInScreen = () => [h("h1", {}, "Our Shelf"),
 function homeScreen() {
   const l = shelf(), empty = !l.artist.length && !l.show.length;
   return [h("h1", {}, "Our Shelf"),
-    empty && h("p", { style: "margin-top:.75rem" }, "Nothing here yet. Add the first artist or podcast and it will stay right here."),
+    empty && h("p", { style: "margin-top:.75rem" }, "Nothing here yet. If someone sent you a list, copy it and paste it here. Or add artists and podcasts one by one."),
+    empty && h("div", { class: "actions" }, h("button", { class: "btn main", onclick: pasteList }, "Paste our list")),
     l.artist.length > 0 && [h("h2", {}, "Artists"), h("div", { class: "shelf" }, l.artist.map(a =>
       h("button", { onclick: () => go("/artist/" + a.id) }, cover(a.image), h("span", { class: "name", dir: "auto" }, a.name))))],
     l.show.length > 0 && [h("h2", {}, "Podcasts"), h("ul", { class: "rows" }, l.show.map(s =>
       h("li", {}, h("button", { class: "row", onclick: () => go("/show/" + s.id) }, cover(s.image), h("strong", { class: "grow", dir: "auto" }, s.name)))))],
-    h("div", { class: "foot" }, h("button", { class: empty ? "btn main" : "btn", onclick: () => go("/edit") }, empty ? "Add to the shelf" : "Change what's here"),
+    h("div", { class: "foot" }, h("button", { class: "btn", onclick: () => go("/edit") }, empty ? "Add one by one" : "Change what's here"),
       h("span", { class: "small soft" }, "Music and podcasts from Spotify"))].flat(2);
 }
 
@@ -439,13 +468,8 @@ function editScreen() {
     if (!q) return;
     box.blur(); out.replaceChildren(h("p", { class: "soft", style: "margin-top:1rem" }, "Looking…"));
     try {
-      const links = [...q.matchAll(/(artist|show)[/:]([A-Za-z0-9]{22})/g)];
-      if (links.length) {
-        let ok = 0;
-        for (const [, type, id] of links) { try { approve(type, await api(`/${type}s/${id}`)); ok++; } catch (e) { if (e.status !== 404 && e.status !== 400) throw e; } }
-        out.replaceChildren(); box.value = ""; drawMine();
-        return toast(ok === links.length ? `Added ${ok}.` : `Added ${ok} of ${links.length}. The others were not found.`);
-      }
+      const added = await addLinks(q);
+      if (added) { out.replaceChildren(); box.value = ""; drawMine(); return toast(added); }
       const r = await api("/search?" + new URLSearchParams({ q, type: "artist,show", limit: 5 }));
       const hits = [...(r.artists?.items || []).filter(Boolean).map(x => ["artist", x]), ...(r.shows?.items || []).filter(Boolean).map(x => ["show", x])];
       out.replaceChildren(hits.length ? h("ul", { class: "rows", style: "margin-top:1rem" }, hits.map(([type, x]) => {
@@ -453,7 +477,7 @@ function editScreen() {
         if (approved(type, x.id)) { b.disabled = true; b.textContent = "Added"; }
         return line(type, x, pic(x.images), b);
       })) : h("p", { class: "soft", style: "margin-top:1rem" }, "Nothing found by that name."));
-    } catch (e) { out.replaceChildren(); toast(e.message); }
+    } catch (e) { out.replaceChildren(); drawMine(); toast(e.message); }
   }
   drawMine();
   return [backBtn("/"), h("h1", {}, "Change the shelf"),
