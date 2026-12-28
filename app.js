@@ -6,6 +6,7 @@ const CFG = window.SHELF_CONFIG || {};
 const API = CFG.apiBase || "https://api.spotify.com/v1";
 const ACCOUNTS = CFG.accountsBase || "https://accounts.spotify.com";
 // Spotify's web player asks for the email and private scopes; this app never reads either.
+const VERSION = 6;
 const SCOPES = "streaming user-read-email user-read-private user-modify-playback-state user-read-playback-position";
 const REDIRECT = location.origin + location.pathname.replace(/index\.html$/, "");
 const $ = id => document.getElementById(id);
@@ -489,14 +490,19 @@ function showScreen(id) {
 }
 const notHere = () => [backBtn("/"), h("h1", {}, "Not on your shelf"), h("p", { style: "margin-top:.75rem" }, "Add it first if you want it here.")];
 
+// Whether the phone can reach the places Spotify's player needs. A content filter, ad blocker or VPN may stop them.
+async function reach(host) {
+  try { await fetch("https://" + host + "/", { mode: "no-cors", cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(8000) }); return ""; } catch { return host; }
+}
 // A short report that can be sent to whoever looks after the app.
 async function checkPlayerReport(box) {
   box.replaceChildren(h("p", { class: "soft" }, "Checking… this can take up to a minute."));
   const can = async (sys, types) => { try { await navigator.requestMediaKeySystemAccess(sys, [{ initDataTypes: types, audioCapabilities: [{ contentType: 'audio/mp4; codecs="mp4a.40.2"' }] }]); return true; } catch { return false; } };
   const drm = [await can("com.widevine.alpha", ["cenc"]) && "Widevine", await can("com.apple.fps.1_0", ["sinf", "skd", "cenc"]) && "FairPlay"].filter(Boolean);
+  const blocked = (await Promise.all(["apresolve.spotify.com", "spclient.wg.spotify.com", "gew1-spclient.spotify.com", "gue1-dealer.g2.spotify.com", "gew1-dealer.g2.spotify.com"].map(reach))).filter(Boolean);
   let started = "yes"; try { await readyDevice(); } catch { started = "NO"; }
-  const text = ["Our Shelf player check", "Protected music supported: " + (drm.join(", ") || "NO"), "Spotify's player downloaded: " + (window.Spotify ? "yes" : "NO"), "Player started: " + started,
-    "Spotify's complaint: " + (refused || trouble || "none"), "Steps: " + notes.join(", "), "App version: 5", "Opened from: " + (matchMedia("(display-mode: standalone)").matches || navigator.standalone ? "Home Screen icon" : "browser"), "Browser: " + navigator.userAgent].join("\n");
+  const text = ["Our Shelf player check", "App version: " + VERSION, "Protected music supported: " + (drm.join(", ") || "NO"), "Spotify's player downloaded: " + (window.Spotify ? "yes" : "NO"), "Player started: " + started,
+    "Spotify's complaint: " + (refused || trouble || "none"), "Places the phone cannot reach: " + (blocked.join(", ") || "none"), "Steps: " + notes.join(", "), "Opened from: " + (matchMedia("(display-mode: standalone)").matches || navigator.standalone ? "Home Screen icon" : "browser"), "Browser: " + navigator.userAgent].join("\n");
   box.replaceChildren(h("p", { style: "white-space:pre-wrap;overflow-wrap:anywhere" }, text),
     h("div", { class: "actions" }, h("button", { class: "btn main", onclick: () => navigator.clipboard.writeText(text).then(() => toast("Copied."), () => toast("Take a screenshot instead.")) }, "Copy this")));
 }
@@ -541,7 +547,7 @@ function editScreen() {
     h("h2", {}, "This phone"),
     h("div", { class: "actions", style: "margin-top:0" },
       h("button", { class: "btn", onclick: () => checkPlayerReport(report) }, "Check the player"),
-      h("button", { class: "btn", onclick: () => { player?.disconnect(); player = deviceId = now = job = null; mustStart = true; playTurn++; ["token", "now", "last"].forEach(store.del); drawPlayer(); go("/"); render(); } }, "Sign out")), report];
+      h("button", { class: "btn", onclick: () => { player?.disconnect(); player = deviceId = now = job = null; mustStart = true; playTurn++; ["token", "now", "last"].forEach(store.del); drawPlayer(); go("/"); render(); } }, "Sign out")), report, h("p", { class: "small soft", style: "margin-top:1rem" }, "App version " + VERSION)];
 }
 
 /* ---------- routing ---------- */
@@ -574,12 +580,19 @@ addEventListener("hashchange", async () => {
   await render(); scrollTo(0, back ? scrolls.get(here) || 0 : 0);
   $("view").focus({ preventScroll: true });
 });
-document.addEventListener("visibilitychange", () => { if (document.hidden) return; checkPlayer(); if (store.get("token") && !deviceId) readyDevice().catch(() => {}); });
+let update = () => {}; // looks for a newer version of this app
+document.addEventListener("visibilitychange", () => { if (document.hidden) return; checkPlayer(); update(); if (store.get("token") && !deviceId) readyDevice().catch(() => {}); });
 
 (async () => {
   await finishSignIn();
   await render();
   if (store.get("token")) readyDevice().catch(() => {}); // ready before the first tap
   navigator.storage?.persist?.().catch(() => {});
-  if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+  if (!("serviceWorker" in navigator)) return;
+  // When a newer version arrives, switch to it, but never in the middle of a song.
+  let had = !!navigator.serviceWorker.controller, newer = false;
+  const swap = () => { if (newer && !now?.is_playing && !starting && !document.querySelector("dialog[open]") && !location.hash.startsWith("#/edit")) location.reload(); };
+  navigator.serviceWorker.addEventListener("controllerchange", () => { if (had) newer = true; had = true; swap(); });
+  setInterval(swap, 5000);
+  navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).then(r => { update = () => r.update().catch(() => {}); }, () => {});
 })();
