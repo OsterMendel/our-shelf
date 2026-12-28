@@ -17,6 +17,7 @@ The music plays inside this app, through Spotify's official web player. The phon
 
 ## Good to know
 
+- If nothing plays, open *Change what's here > Check the player*. It says what is wrong and can be copied and sent.
 - Closing the app stops the sound. Opening it again and tapping play carries on from the same place.
 - When an album ends, Spotify may try to continue with its own choices. The app pauses it.
 - On a locked phone, a playing song or episode should continue, but moving on to the next song may wait until the app is opened. This depends on the phone.
